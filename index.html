@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111111">
+<title>Kurviger Tourer+ by Tino</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #111111;
+  color: #ffffff;
+  font-family: -apple-system, Arial, sans-serif;
+}
+header {
+  padding: 28px 20px;
+  border-bottom: 4px solid #e10600;
+}
+h1 { margin: 0; font-size: 30px; }
+.red { color: #ff3028; }
+main { padding: 18px; max-width: 700px; margin: auto; }
+.panel {
+  background: #202020;
+  border: 1px solid #383838;
+  border-radius: 16px;
+  padding: 20px;
+  margin-bottom: 16px;
+}
+button {
+  background: #d50000;
+  color: white;
+  border: 0;
+  border-radius: 12px;
+  padding: 17px;
+  width: 100%;
+  font-size: 17px;
+  font-weight: bold;
+}
+button:disabled { opacity: 0.4; }
+small { color: #aaaaaa; }
+#result { line-height: 1.8; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+<h1>Kurviger Tourer<span class="red">+</span></h1>
+<p>by Tino</p>
+<small>Motorcycle Touring Edition · V0.1</small>
+</header>
+
+<main>
+<section class="panel">
+<h2>Meine Motorradtour</h2>
+<p>Importiere deine GPX-Datei.</p>
+<input type="file" id="gpx" accept=".gpx" hidden>
+<button onclick="document.getElementById('gpx').click()">
+GPX-Datei importieren
+</button>
+</section>
+
+<section class="panel">
+<h2>Touranalyse</h2>
+<div id="result">Noch keine Tour geladen.</div>
+</section>
+
+<section class="panel">
+<h2>Tourenprofil</h2>
+<p>Motorrad: Ducati Multistrada V4 Pikes Peak</p>
+<p>Tagesetappe: maximal 350 km</p>
+<p>Autobahn: vermeiden</p>
+<p>Schotter und Offroad: ausgeschlossen</p>
+<small>Planungsvorgaben – automatische Straßenprüfung noch nicht verfügbar.</small>
+</section>
+
+<section class="panel">
+<button id="export" disabled>GPX exportieren</button>
+</section>
+</main>
+
+<script>
+let currentFile = null;
+const result = document.getElementById('result');
+const exportButton = document.getElementById('export');
+
+function distance(a,b) {
+  const rad = Math.PI / 180;
+  const dLat = (b.lat-a.lat)*rad;
+  const dLon = (b.lon-a.lon)*rad;
+  const h = Math.sin(dLat/2)**2 +
+    Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*
+    Math.sin(dLon/2)**2;
+  return 6371*2*Math.asin(Math.sqrt(Math.min(1,h)));
+}
+
+document.getElementById('gpx').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  currentFile = null;
+  exportButton.disabled = true;
+
+  try {
+    const xml = new DOMParser().parseFromString(
+      await file.text(), 'application/xml'
+    );
+    if (xml.querySelector('parsererror') ||
+        xml.documentElement.localName !== 'gpx') {
+      throw new Error('Ungültige GPX-Datei.');
+    }
+
+    let groups = Array.from(
+      xml.getElementsByTagNameNS('*','trkseg')
+    );
+    let tag = 'trkpt';
+
+    if (!groups.length) {
+      groups = Array.from(
+        xml.getElementsByTagNameNS('*','rte')
+      );
+      tag = 'rtept';
+    }
+
+    let km = 0;
+    let count = 0;
+
+    for (const group of groups) {
+      const points = Array.from(
+        group.getElementsByTagNameNS('*',tag)
+      ).map(p => ({
+        lat: parseFloat(p.getAttribute('lat')),
+        lon: parseFloat(p.getAttribute('lon'))
+      }));
+
+      if (points.some(p =>
+        !Number.isFinite(p.lat) ||
+        !Number.isFinite(p.lon) ||
+        Math.abs(p.lat)>90 ||
+        Math.abs(p.lon)>180
+      )) throw new Error('Ungültige Koordinaten.');
+
+      count += points.length;
+      for(let i=1;i<points.length;i++){
+        km += distance(points[i-1],points[i]);
+      }
+    }
+
+    if(count<2) throw new Error('Zu wenige Streckenpunkte.');
+
+    result.textContent =
+      'Datei: '+file.name+' | Streckenlänge: ca. '+
+      km.toFixed(1)+' km | Streckenpunkte: '+count+
+      ' | Straßenbelag: nicht geprüft.';
+
+    currentFile = file;
+    exportButton.disabled = false;
+  } catch(err) {
+    result.textContent = err.message;
+  }
+});
+
+exportButton.addEventListener('click', () => {
+  if(!currentFile) return;
+  const url = URL.createObjectURL(currentFile);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = currentFile.name;
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+</script>
+</body>
+</html>
