@@ -325,7 +325,44 @@ $('remove').addEventListener('click',()=>{$('tourMap').hidden=true;$('preview').
       }catch(e){if(!current())return;traffic={points:best.pts,error:cpTrafficError(e)};}
       if(!current())return;
       status.textContent='Motorradfahrverbote und saisonale Regeln werden geprüft …';
-      let timed;try{const audit=await cpTimedAudit([best,...candidates.filter(c=>c!==best)],departure,signal,m=>{if(current())status.textContent=m;});if(!current())return;timed=audit.get(best);if(timed?.blocked){const alternate=candidates.find(c=>c!==best&&audit.get(c)?.complete&&!audit.get(c)?.blocked&&!audit.get(c)?.unknown&&traffic?.evaluated?.some(t=>t.candidate===c&&!t.hits.length&&!t.unknown));if(alternate){const avoided=timed.items.filter(x=>x.state==='blocked');best=alternate;timed={...audit.get(best),avoided};const t=traffic.evaluated.find(x=>x.candidate===best);traffic={...traffic,points:best.pts,summary:{...cpChooseTraffic([t,...traffic.evaluated.filter(x=>x!==t)]),switched:true}};reports.push('Alternative wegen zeitabhängigem Fahrverbot gewählt.');}}}catch(e){if(!current())return;timed={complete:false,blocked:0,unknown:1,items:[],error:'OSM-Prüfung nicht verfügbar: '+String(e.message||'Verbindung fehlgeschlagen')};}
+
+      let timed;
+      try{
+        const audit=await cpTimedAudit([best,...candidates.filter(c=>c!==best)],departure,signal,m=>{if(current())status.textContent=m;});
+        if(!current())return;timed=audit.get(best);
+        if(timed?.blocked){
+          const originalBest=best,originalTimed=timed,blocked=cpBlockedRoadPoints(best,timed,[a,...chosen,b],distance);
+          const avoided=timed.items.filter(x=>x.state==='blocked');
+          const safeTimed=r=>r?.complete&&!r.blocked&&!r.unknown;
+          const safeTraffic=c=>traffic?.evaluated?.some(t=>t.candidate===c&&!t.hits.length&&!t.unknown);
+          let alternate=candidates.find(c=>c!==best&&safeTimed(audit.get(c))&&cpAvoidedIds(c,blocked.ids)&&safeTraffic(c));
+          let alternateTimed=alternate?audit.get(alternate):null;
+          if(!alternate&&!halted&&blocked.points.length){
+            status.textContent='Gesperrte Straße wird gezielt umfahren …';
+            try{
+              const response=await api('route',{...payload,alternates:0,exclude_locations:blocked.points},signal);
+              if(!current())return;const from=trips.length;trips.push(response.trip);
+              await validateTrips(from,options,extraMode?1.25:1.5);
+              if(!current())return;const c=candidates.find(x=>x.j===from);
+              if(!c||!cpAvoidedIds(c,blocked.ids))throw Error('Gesperrte Straße weiterhin enthalten oder Strecke verworfen');
+              const nextTimed=(await cpTimedAudit([c],departure,signal,m=>{if(current())status.textContent=m;})).get(c);
+              if(!current())return;if(!safeTimed(nextTimed))throw Error('Zeitprüfung nicht vollständig konfliktfrei');
+              const refreshed=await cpFetchTraffic([...candidates.map(x=>x.pts)],signal,m=>{if(current())status.textContent=m;});
+              if(!current())return;const geo=trafficGeometry(),evaluated=candidates.map(x=>({candidate:x,...geo.match([x.pts],refreshed.incidents,x)}));
+              const hit=evaluated.find(x=>x.candidate===c);
+              if(!hit||hit.hits.length||hit.unknown)throw Error('Live-Sperrungsprüfung der Umfahrung nicht konfliktfrei');
+              traffic={points:c.pts,summary:cpChooseTraffic([hit,...evaluated.filter(x=>x!==hit)]),preferredJ:originalBest.j,count:refreshed.incidents.length,at:refreshed.at,evaluated,extraAttempt:true};
+              alternate=c;alternateTimed=nextTimed;reports.push('Gezielte OSM-Umfahrung vollständig abgeglichen.');
+            }catch(e){if(!current())return;reports.push('Gezielte Umfahrung nicht bestätigt: '+String(e.message||'Keine Antwort'));}
+          }else if(!alternate&&!blocked.points.length)reports.push('Gezielte Umfahrung nicht möglich: '+blocked.reason);
+          if(alternate){
+            best=alternate;timed={...alternateTimed,avoided};
+            const t=traffic.evaluated.find(x=>x.candidate===best);
+            traffic={...traffic,points:best.pts,summary:{...cpChooseTraffic([t,...traffic.evaluated.filter(x=>x!==t)]),switched:true}};
+            reports.push('Alternative wegen zeitabhängigem Fahrverbot gewählt.');
+          }else{best=originalBest;timed={...originalTimed,detourFailed:true};}
+        }
+      }catch(e){if(!current())return;timed={complete:false,blocked:0,unknown:1,items:[],error:'OSM-Prüfung nicht verfügbar: '+String(e.message||'Verbindung fehlgeschlagen')};}
       if(!current())return;window.cpTrafficDecision=traffic;window.cpTimedDecision={points:best.pts,candidate:best,report:timed};cpShowTimed(timed);
       const {trip,pts,km,seconds,ci,edges,checked,minor}=best;
       const heights=trip.legs.map(l=>l.elevation);
@@ -780,6 +817,33 @@ async function cpTimedAudit(candidates,departure,signal,progress=()=>{}){
  return results;
 }
 
+
+function cpBlockedRoadPoints(candidate,report,stops,dist){
+ const ids=new Set((report?.items||[]).filter(x=>x.state==='blocked').map(x=>Number(x.id)).filter(x=>Number.isSafeInteger(x)&&x>0));
+ if(!ids.size)return {ids,points:[],reason:'Keine eindeutige Sperrstelle'};
+ const points=[];
+ for(const id of ids){
+  const edges=candidate.edges.filter(e=>Number(e.way_id)===id).sort((a,b)=>b.length-a.length);
+  let picked=null;
+  for(const e of edges){
+   const g=candidate.matched.slice(e.begin_shape_index,e.end_shape_index+1);if(g.length<2)continue;
+   const ds=[0];for(let i=1;i<g.length;i++)ds.push(ds[i-1]+dist(g[i-1],g[i]));
+   const total=ds.at(-1);if(total<.015)continue;
+   for(const f of [.5,.25,.75]){
+    const target=total*f;let j=1;while(j<ds.length-1&&ds[j]<target)j++;
+    const t=(target-ds[j-1])/(ds[j]-ds[j-1]||1),p={lat:g[j-1].lat+(g[j].lat-g[j-1].lat)*t,lon:g[j-1].lon+(g[j].lon-g[j-1].lon)*t};
+    if(stops.some(q=>dist(p,q)<.15))continue;
+    picked=p;break;
+   }
+   if(picked)break;
+  }
+  if(!picked)return {ids,points:[],reason:'Sperrung zu nah an Start, Ziel oder Zwischenziel'};
+  if(points.length>=8)return {ids,points:[],reason:'Zu viele gesperrte Abschnitte'};
+  points.push(picked);
+ }
+ return {ids,points,reason:''};
+}
+function cpAvoidedIds(candidate,ids){return candidate.edges.every(e=>Number.isSafeInteger(Number(e.way_id))&&Number(e.way_id)>0&&!ids.has(Number(e.way_id)));}
 function cpShortRule(item){
  const rules=item.rules||[];
  for(const rule of rules){
@@ -808,7 +872,7 @@ function cpShowTimed(r){
  const root=$('cpTimedList'),status=$('cpTimedStatus'),details=$('cpTimedDetails');root.replaceChildren();if(!r){status.textContent='Zeitprüfung nicht verfügbar.';details.hidden=true;return;}
  const groups=cpGroupTimed(r.items),blocked=groups.filter(g=>g.state==='blocked'),unknown=groups.filter(g=>g.state==='unknown');
  status.textContent=r.error||(blocked.length?blocked.length+' Fahrverbot(e) zur Durchfahrtszeit.':unknown.length?'Fahrverbote teilweise unklar.':r.complete?'Keine aktiven Fahrverbote erkannt.':'Zeitprüfung unvollständig.')+(!r.complete&&!r.error?' Daten fehlen.':'');
- status.style.color=r.blocked||r.unknown||!r.complete?'#f08b35':'';
+ if(r.detourFailed)status.textContent+=' Keine geprüfte Umfahrung gefunden.';status.style.color=r.blocked||r.unknown||!r.complete?'#f08b35':'';
  const avoided=cpGroupTimed(r.avoided||[]);
  for(const g of avoided){const p=document.createElement('p');p.textContent='Umfahrung gewählt: '+g.name+' – '+g.rule;root.append(p);}
  for(const g of groups){const p=document.createElement('p'),strong=document.createElement('strong');strong.textContent=g.name+' – '+g.rule;p.append(strong,document.createElement('br'),document.createTextNode(g.state==='blocked'?'Zur Durchfahrtszeit gesperrt':g.state==='unknown'?'Nicht eindeutig geprüft':'Zur Durchfahrtszeit nicht aktiv'));const tech=document.createElement('details'),sum=document.createElement('summary'),body=document.createElement('small');sum.textContent='Details';body.textContent='Durchfahrt '+g.first+(g.last!==g.first?' bis '+g.last:'')+' · '+g.ids.size+' OSM-Straßen-ID(s) · '+g.rules.join(' / ');tech.append(sum,body);p.append(tech);root.append(p);}
