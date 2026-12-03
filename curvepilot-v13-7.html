@@ -334,7 +334,8 @@ $('remove').addEventListener('click',()=>{$('tourMap').hidden=true;$('preview').
           const originalBest=best,originalTimed=timed,blocked=cpBlockedRoadPoints(best,timed,[a,...chosen,b],distance);
           const avoided=timed.items.filter(x=>x.state==='blocked');
           const safeTimed=r=>r?.complete&&!r.blocked&&!r.unknown;
-          const safeTraffic=c=>traffic?.evaluated?.some(t=>t.candidate===c&&!t.hits.length&&!t.unknown);
+          const hasLiveKey=!!cpTrafficKey();
+          const safeTraffic=c=>!hasLiveKey||traffic?.evaluated?.some(t=>t.candidate===c&&!t.hits.length&&!t.unknown);
           let alternate=candidates.find(c=>c!==best&&safeTimed(audit.get(c))&&cpAvoidedIds(c,blocked.ids)&&safeTraffic(c));
           let alternateTimed=alternate?audit.get(alternate):null;
           if(!alternate&&!halted&&blocked.points.length){
@@ -347,18 +348,26 @@ $('remove').addEventListener('click',()=>{$('tourMap').hidden=true;$('preview').
               if(!c||!cpAvoidedIds(c,blocked.ids))throw Error('Gesperrte Straße weiterhin enthalten oder Strecke verworfen');
               const nextTimed=(await cpTimedAudit([c],departure,signal,m=>{if(current())status.textContent=m;})).get(c);
               if(!current())return;if(!safeTimed(nextTimed))throw Error('Zeitprüfung nicht vollständig konfliktfrei');
-              const refreshed=await cpFetchTraffic([...candidates.map(x=>x.pts)],signal,m=>{if(current())status.textContent=m;});
-              if(!current())return;const geo=trafficGeometry(),evaluated=candidates.map(x=>({candidate:x,...geo.match([x.pts],refreshed.incidents,x)}));
-              const hit=evaluated.find(x=>x.candidate===c);
-              if(!hit||hit.hits.length||hit.unknown)throw Error('Live-Sperrungsprüfung der Umfahrung nicht konfliktfrei');
-              traffic={points:c.pts,summary:cpChooseTraffic([hit,...evaluated.filter(x=>x!==hit)]),preferredJ:originalBest.j,count:refreshed.incidents.length,at:refreshed.at,evaluated,extraAttempt:true};
-              alternate=c;alternateTimed=nextTimed;reports.push('Gezielte OSM-Umfahrung vollständig abgeglichen.');
+              if(hasLiveKey){
+                // Validate the new candidate alone rather than re-query all old routes.
+                const refreshed=await cpFetchTraffic([c.pts],signal,m=>{if(current())status.textContent=m;});
+                if(!current())return;
+                const hit={candidate:c,...trafficGeometry().match([c.pts],refreshed.incidents,c)};
+                if(hit.hits.length||hit.unknown)throw Error('Live-Sperrungsprüfung der Umfahrung nicht konfliktfrei');
+                traffic={points:c.pts,summary:cpChooseTraffic([hit]),preferredJ:originalBest.j,count:refreshed.incidents.length,at:refreshed.at,evaluated:[hit],extraAttempt:true};
+              }
+              alternate=c;alternateTimed=nextTimed;reports.push('Gezielte OSM-Umfahrung geprüft'+(hasLiveKey?' · Live-Abgleich bestanden.':' · Live-Sperrungen nicht geprüft (TomTom-Schlüssel fehlt).'));
             }catch(e){if(!current())return;reports.push('Gezielte Umfahrung nicht bestätigt: '+String(e.message||'Keine Antwort'));}
           }else if(!alternate&&!blocked.points.length)reports.push('Gezielte Umfahrung nicht möglich: '+blocked.reason);
           if(alternate){
             best=alternate;timed={...alternateTimed,avoided};
-            const t=traffic.evaluated.find(x=>x.candidate===best);
-            traffic={...traffic,points:best.pts,summary:{...cpChooseTraffic([t,...traffic.evaluated.filter(x=>x!==t)]),switched:true}};
+            if(hasLiveKey){
+              const t=traffic.evaluated.find(x=>x.candidate===best);
+              traffic={...traffic,points:best.pts,summary:{...cpChooseTraffic([t,...traffic.evaluated.filter(x=>x!==t)]),switched:true}};
+            }else{
+              traffic={points:best.pts,error:'TomTom-Schlüssel fehlt; OSM-Umfahrung geprüft, aktuelle Vollsperrungen nicht geprüft'};
+              timed={...timed,liveUnchecked:true};
+            }
             reports.push('Alternative wegen zeitabhängigem Fahrverbot gewählt.');
           }else{best=originalBest;timed={...originalTimed,detourFailed:true};}
         }
@@ -872,7 +881,7 @@ function cpShowTimed(r){
  const root=$('cpTimedList'),status=$('cpTimedStatus'),details=$('cpTimedDetails');root.replaceChildren();if(!r){status.textContent='Zeitprüfung nicht verfügbar.';details.hidden=true;return;}
  const groups=cpGroupTimed(r.items),blocked=groups.filter(g=>g.state==='blocked'),unknown=groups.filter(g=>g.state==='unknown');
  status.textContent=r.error||(blocked.length?blocked.length+' Fahrverbot(e) zur Durchfahrtszeit.':unknown.length?'Fahrverbote teilweise unklar.':r.complete?'Keine aktiven Fahrverbote erkannt.':'Zeitprüfung unvollständig.')+(!r.complete&&!r.error?' Daten fehlen.':'');
- if(r.detourFailed)status.textContent+=' Keine geprüfte Umfahrung gefunden.';status.style.color=r.blocked||r.unknown||!r.complete?'#f08b35':'';
+ if(r.detourFailed)status.textContent+=' Keine geprüfte Umfahrung gefunden.';if(r.liveUnchecked)status.textContent+=' Live-Sperrungen nicht geprüft.';status.style.color=r.blocked||r.unknown||!r.complete?'#f08b35':'';
  const avoided=cpGroupTimed(r.avoided||[]);
  for(const g of avoided){const p=document.createElement('p');p.textContent='Umfahrung gewählt: '+g.name+' – '+g.rule;root.append(p);}
  for(const g of groups){const p=document.createElement('p'),strong=document.createElement('strong');strong.textContent=g.name+' – '+g.rule;p.append(strong,document.createElement('br'),document.createTextNode(g.state==='blocked'?'Zur Durchfahrtszeit gesperrt':g.state==='unknown'?'Nicht eindeutig geprüft':'Zur Durchfahrtszeit nicht aktiv'));const tech=document.createElement('details'),sum=document.createElement('summary'),body=document.createElement('small');sum.textContent='Details';body.textContent='Durchfahrt '+g.first+(g.last!==g.first?' bis '+g.last:'')+' · '+g.ids.size+' OSM-Straßen-ID(s) · '+g.rules.join(' / ');tech.append(sum,body);p.append(tech);root.append(p);}
