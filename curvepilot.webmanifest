@@ -1,0 +1,19 @@
+{
+  "id": "./curvepilot.html",
+  "name": "CurvePilot by Tino",
+  "short_name": "CurvePilot",
+  "start_url": "./curvepilot.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#101010",
+  "theme_color": "#101010",
+  "lang": "de",
+  "icons": [
+    {
+      "src": "./curvepilot-icon-v148.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
